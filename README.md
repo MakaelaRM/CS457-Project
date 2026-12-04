@@ -43,12 +43,6 @@ Use `-i localhost` for local testing. Enter a Knight name, then choose an action
 
 **Reconnecting:** If a client is killed (Ctrl+C or a dropped link), the server keeps the match for 60 seconds. Run `client.py` again with the **same Knight name** and the match resumes from the saved state.
 
-**Tests:**
-
-```
-python3 -m unittest discover -s tests -v
-python3 tests/demo_reconnect.py      # real server + clients, writes the reconnect log
-```
 
 ## Project Layout
 
@@ -61,14 +55,3 @@ python3 tests/demo_reconnect.py      # real server + clients, writes the reconne
 | `docs/sprint_2_concurrency.md` | Concurrency design |
 | `docs/sprint_4_topology.yaml` | CML topology export |
 | `Sprint 3/`, `Sprint 4/`, `Sprint 5/` | Sprint deliverables, logs, captures, report |
-
-## Game Balance
-
-| Setting | Value |
-| --- | --- |
-| HP / stamina | 100 / 50 |
-| Sword | 15 stamina, 25 damage, speed 1 |
-| Bow | 5 stamina, 12 damage, speed 2 |
-| Block | 5 stamina, speed 3, blocked hits do 25% damage, 35% stun chance |
-| Prepare | +15 HP, +15 stamina, x1.5 speed next round |
-| Round limit | 30 rounds (draw) |
