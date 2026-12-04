@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Knight Duel client (CS 457, Sprint 3).
+"""Knight Duel client (CS 457, Sprints 3-5).
 
 Connects to the Knight Duel server, joins a match and lets the player pick an
 action each round.  Messages are newline-delimited UTF-8 JSON
-(docs/protocol_blueprint.md).
+(docs/sprint_1_protocol.md).
+
+Sprint 5: if the connection drops mid-match (Ctrl+C, closed terminal, network
+failure) the server holds the match for a grace period.  Run the client again
+with the SAME name to rejoin; the server answers with STATE_RESUME and the
+duel continues where it left off.  Typing q is different: it sends DISCONNECT
+and forfeits the match immediately.
 
 Usage:
     python3 client.py -h
@@ -16,6 +22,7 @@ import json
 import os
 import queue
 import socket
+import struct
 import sys
 import threading
 import time
@@ -88,6 +95,7 @@ def open_connection(server_ip, port):
     """Create the TCP socket and connect; exit(1) with a message on failure."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(CONNECT_TIMEOUT_SECS)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
         sock.connect((server_ip, port))
     except (ConnectionRefusedError, socket.timeout, OSError) as exc:
@@ -235,7 +243,12 @@ class GameClient:
         if kind == "eof":                       # stdin ended: leave cleanly
             self.quit_game()
         else:
-            self.finish(1, f"\n[ERROR] Lost connection: {value}.")
+            hint = ""
+            if self.mode not in ("CONNECTING", "WAITING") or self.my_id:
+                hint = ("\nIf the match was still running, start the client "
+                        "again with the same name within the grace period "
+                        "to rejoin.")
+            self.finish(1, f"\n[ERROR] Lost connection: {value}.{hint}")
 
     # -- server messages --------------------------------------------------
     def on_message(self, msg):
@@ -244,6 +257,7 @@ class GameClient:
             "LOBBY_WAIT": self.on_lobby_wait,
             "GAME_START": self.on_game_start,
             "STATE_UPDATE": self.on_state_update,
+            "STATE_RESUME": self.on_state_resume,
             "ERROR": self.on_error,
             "GAME_OVER": self.on_game_over,
         }.get(kind)
@@ -269,6 +283,13 @@ class GameClient:
     def on_state_update(self, payload):
         self.players = payload["players"]
         self.round = payload["round"]
+        if payload["phase"] == "PLAYER_DISCONNECTED":
+            print("\n[!] " + "; ".join(payload["combat_log"]))
+            print("    The match is paused for that player; your state is "
+                  "safe on the server.")
+            if self.mode == "SELECTING":
+                print("> ", end="", flush=True)
+            return
         print("\n--- Round %d results ---" % payload["completed_round"])
         for line in payload["combat_log"]:
             print("  *", line)
@@ -277,6 +298,25 @@ class GameClient:
         else:
             print(render_board(self.players, self.my_id, self.round))
             self.mode = "WAITING"
+
+    def on_state_resume(self, payload):
+        """STATE_RESUME: restore the board after a (re)connection."""
+        self.my_id = payload["assigned_player_id"]
+        self.players = payload["players"]
+        self.round = payload["round"]
+        print(f"\n*** {payload['message']} ***")
+        if payload["last_round_log"]:
+            print("--- Most recent round results ---")
+            for line in payload["last_round_log"]:
+                print("  *", line)
+        stunned = self.players[self.my_id]["stunned"]
+        if payload["you_submitted"] and not stunned:
+            print(render_board(self.players, self.my_id, self.round))
+            self.mode = "SUBMITTED"
+            print("Your move for this round is already locked in. "
+                  f"Waiting for {self.opponent()}...")
+        else:
+            self.start_selection()          # prints the board itself
 
     def start_selection(self):
         print(render_board(self.players, self.my_id, self.round))
@@ -356,6 +396,19 @@ class GameClient:
         self.finish(0, "You left the game.")
 
 
+def abort_connection(sock):
+    """Close with a TCP RST (SO_LINGER 0), like a crashed client would.
+
+    The server then sees ConnectionResetError instead of a clean EOF.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack("ii", 1, 0))
+        sock.close()
+    except OSError:
+        pass
+
+
 def main():
     args = parse_args()
     server_ip = resolve_hostname(args.hostname)
@@ -372,7 +425,11 @@ def main():
     try:
         code = client.run()
     except KeyboardInterrupt:
-        client.quit_game()
+        # Deliberately NO DISCONNECT message: Ctrl+C behaves like a crashed
+        # client so the server holds the match and allows a reconnect.
+        print("\nClient terminated abruptly (Ctrl+C). Run it again with the "
+              "same name to rejoin.")
+        abort_connection(sock)
         code = 0
     except (BrokenPipeError, ConnectionError) as exc:
         print(f"\n[ERROR] Lost connection: {exc}")

@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Knight Duel server (CS 457, Sprint 3).
+"""Knight Duel server (CS 457, Sprints 3-5).
 
 A single-threaded, non-blocking TCP server built on ``selectors`` (the
-"Option B" concurrency model from docs/concurrency_design.md).  It runs one
-two-player match at a time and drives the FSM from docs/fsm_specification.md:
+"Option B" concurrency model from docs/sprint_2_concurrency.md).  It runs one
+two-player match at a time and drives the FSM from docs/sprint_1_fsm.md:
 
     INIT -> WAITING_FOR_PLAYERS -> GAME_START -> PLAYER_TURN
          -> EVALUATE_MOVE -> (PLAYER_TURN | GAME_OVER) -> CLEANUP -> ...
 
-Wire format (docs/protocol_blueprint.md): one UTF-8 JSON object per line,
+Wire format (docs/sprint_1_protocol.md): one UTF-8 JSON object per line,
 terminated by ``\\n``.  Each message has ``msg_type``, ``player_id``,
 ``payload`` and ``timestamp``.
+
+Sprint 5 adds stateful reconnection: if a player's connection drops
+abruptly during a match, that player becomes TEMPORARILY_DISCONNECTED and the
+server keeps the whole match state in memory for a grace period (60 s by
+default).  A client that sends CONNECT with the same alias is re-attached to
+its Knight and both players receive STATE_RESUME.  If the grace period runs
+out, the opponent wins by FORFEIT.
 
 Usage:
     python3 server.py -h
     python3 server.py -p 8080
+    python3 server.py -p 8080 --grace 60
 """
 
 import argparse
@@ -35,6 +43,7 @@ MAX_MESSAGE_BYTES = 16384      # includes the trailing newline
 RECV_SIZE = 4096
 SELECT_DEADLINE_SECS = 120     # time to submit a move during PLAYER_TURN
 WRITE_TIMEOUT_SECS = 10        # a socket that cannot send this long is dead
+GRACE_SECS = 60                # reconnect window for a dropped player
 MAX_ROUNDS = 30
 
 # Game balance (Sprint 1 left these "to be finalized"; chosen here).
@@ -56,14 +65,14 @@ ACTIONS = {
 
 PLAYER_IDS = ("Player_1", "Player_2")
 CLIENT_TYPES = {"CONNECT", "MOVE", "DISCONNECT"}
-SERVER_TYPES = {"LOBBY_WAIT", "GAME_START", "STATE_UPDATE", "ERROR",
-                "GAME_OVER"}
+SERVER_TYPES = {"LOBBY_WAIT", "GAME_START", "STATE_UPDATE", "STATE_RESUME",
+                "ERROR", "GAME_OVER"}
 ALL_TYPES = CLIENT_TYPES | SERVER_TYPES
 MAX_ALIAS_LEN = 32
 
 
 class State(Enum):
-    """Server-side FSM states (docs/fsm_specification.md, section 2)."""
+    """Server-side FSM states (docs/sprint_1_fsm.md, section 2)."""
     INIT = "INIT"
     WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
     GAME_START = "GAME_START"
@@ -99,6 +108,8 @@ class Connection:
         self.disconnected = False   # departure already handled (once only)
         self.closing = False        # close as soon as outbuf drains
         self.stalled_since = None   # when sending last made no progress
+        self.away = False           # TEMPORARILY_DISCONNECTED (match held)
+        self.away_since = None      # monotonic time the player dropped
 
     def label(self):
         return self.player_id or f"{self.addr[0]}:{self.addr[1]}"
@@ -176,8 +187,9 @@ def check_payload(msg):
 class KnightDuelServer:
     """Event-loop server; the only code that mutates game state."""
 
-    def __init__(self, port):
+    def __init__(self, port, grace=GRACE_SECS):
         self.port = port
+        self.grace = grace                    # reconnect window in seconds
         self.state = State.INIT
         self.sel = selectors.DefaultSelector()
         self.listener = None
@@ -197,6 +209,7 @@ class KnightDuelServer:
         self.round = 0
         self.actions = {}                                # pid -> action
         self.deadline = None
+        self.last_log = []                               # last combat log
 
     # ---- startup / main loop --------------------------------------------
     def start(self):
@@ -229,8 +242,11 @@ class KnightDuelServer:
     def next_timeout(self):
         """Seconds until the nearest deadline (None = wait forever)."""
         times = []
-        if self.state == State.PLAYER_TURN and self.deadline is not None:
+        if (self.state == State.PLAYER_TURN and self.deadline is not None
+                and not self.away_players()):
             times.append(self.deadline)
+        for pid in self.away_players():
+            times.append(self.slots[pid].away_since + self.grace)
         for conn in self.conns.values():
             if conn.stalled_since is not None:
                 times.append(conn.stalled_since + WRITE_TIMEOUT_SECS)
@@ -239,14 +255,20 @@ class KnightDuelServer:
         return max(0.0, min(times) - time.monotonic())
 
     def check_timers(self):
-        """Handle the 120 s selection deadline and stalled writes."""
+        """Handle stalled writes, reconnect grace and the 120 s deadline."""
         t = time.monotonic()
         for conn in list(self.conns.values()):
             if (conn.stalled_since is not None
                     and t - conn.stalled_since >= WRITE_TIMEOUT_SECS):
                 self.drop(conn, "write timeout")
+        for pid in self.away_players():
+            if t - self.slots[pid].away_since >= self.grace:
+                self.grace_expired(pid)
+                return
+        # The selection clock is frozen while a player is away; it restarts
+        # when the player resumes.
         if (self.state == State.PLAYER_TURN and self.deadline is not None
-                and t >= self.deadline):
+                and not self.away_players() and t >= self.deadline):
             self.on_selection_timeout()
 
     def on_selection_timeout(self):
@@ -271,11 +293,14 @@ class KnightDuelServer:
             log(f"accept() failed: {exc}")
             return
         sock.setblocking(False)
+        # Send each small JSON line immediately instead of waiting for an
+        # ACK (Nagle); this keeps turn latency low on slow links.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn = Connection(sock, addr)
         self.conns[sock] = conn
         self.sel.register(sock, selectors.EVENT_READ, data=conn)
         log(f"Connection from {addr[0]}:{addr[1]}")
-        if self.match_is_full():
+        if self.match_is_full() and not self.away_players():
             self.reject_full(conn)
 
     def on_readable(self, conn):
@@ -286,7 +311,7 @@ class KnightDuelServer:
             return
         except (ConnectionResetError, BrokenPipeError,
                 ConnectionAbortedError, socket.timeout, OSError) as exc:
-            self.drop(conn, f"socket error: {exc}")
+            self.drop(conn, f"{type(exc).__name__}: {exc}")
             return
         if data == b"":                       # EOF: peer closed
             self.drop(conn, "EOF")
@@ -305,7 +330,8 @@ class KnightDuelServer:
         """Oversized message: send MESSAGE_TOO_LARGE and close."""
         self.send_error(conn, "MESSAGE_TOO_LARGE",
                         f"Messages are limited to {MAX_MESSAGE_BYTES} bytes.")
-        self.drop(conn, "message too large", graceful=True)
+        self.drop(conn, "message too large", graceful=True,
+                  intentional=True)
 
     def send(self, conn, msg_type, payload):
         """Queue one framed JSON message and try to send it right away."""
@@ -330,7 +356,7 @@ class KnightDuelServer:
             except (BlockingIOError, InterruptedError):
                 break
             except OSError as exc:            # reset, broken pipe, ...
-                self.drop(conn, f"send error: {exc}")
+                self.drop(conn, f"{type(exc).__name__} on send: {exc}")
                 return
             conn.outbuf = conn.outbuf[sent:]
             conn.stalled_since = None         # made progress
@@ -412,7 +438,7 @@ class KnightDuelServer:
         elif kind == "MOVE":
             self.handle_move(conn, msg)
         else:
-            self.drop(conn, "DISCONNECT message")
+            self.drop(conn, "DISCONNECT message (QUIT)", intentional=True)
 
     def match_is_full(self):
         return all(self.slots[p] is not None for p in PLAYER_IDS)
@@ -431,10 +457,14 @@ class KnightDuelServer:
             self.send_error(conn, "INVALID_PLAYER",
                             "CONNECT must use a null player_id.")
             return
+        alias = msg["payload"]["alias"].strip()
+        returning = self.find_away_player(alias)
+        if returning is not None:
+            self.resume_player(conn, returning)
+            return
         if self.match_is_full() or self.state != State.WAITING_FOR_PLAYERS:
             self.reject_full(conn)
             return
-        alias = msg["payload"]["alias"].strip()
         if not alias or len(alias) > MAX_ALIAS_LEN:
             self.send_error(conn, "INVALID_PLAYER",
                             f"Alias must be 1-{MAX_ALIAS_LEN} characters.")
@@ -453,6 +483,83 @@ class KnightDuelServer:
             self.send(conn, "LOBBY_WAIT",
                       {"assigned_player_id": pid,
                        "message": "Waiting for opponent."})
+
+    # ---- Sprint 5: stateful disconnect / reconnect ----------------------
+    def away_players(self):
+        """Player IDs whose connection dropped but whose seat is held."""
+        return [p for p in PLAYER_IDS
+                if self.slots[p] is not None and self.slots[p].away]
+
+    def find_away_player(self, alias):
+        """Return the held seat that belongs to ``alias`` (or None)."""
+        for pid in self.away_players():
+            if self.slots[pid].alias == alias:
+                return pid
+        return None
+
+    def other_of(self, pid):
+        return "Player_2" if pid == "Player_1" else "Player_1"
+
+    def mark_away(self, conn):
+        """Mark a dropped player TEMPORARILY_DISCONNECTED and hold the match.
+
+        Nothing about the game is deleted: Knights, the stored actions, the
+        round number and the stun/speed flags all stay in memory.
+        """
+        pid = conn.player_id
+        conn.away = True
+        conn.away_since = time.monotonic()
+        log(f"{pid} ({conn.alias}) is now TEMPORARILY_DISCONNECTED; holding "
+            f"match state for {self.grace} s (round {self.round})")
+        other = self.slots[self.other_of(pid)]
+        if other is not None and not other.disconnected:
+            self.send(other, "STATE_UPDATE", {
+                "completed_round": max(self.round - 1, 0),
+                "round": self.round,
+                "phase": "PLAYER_DISCONNECTED",
+                "players": self.players_snapshot(),
+                "combat_log": [f"{conn.alias} ({pid}) disconnected. Waiting "
+                               f"up to {self.grace} s for reconnect..."],
+                "grace_seconds": self.grace,
+            })
+
+    def resume_player(self, conn, pid):
+        """Attach a new socket to a held seat and send STATE_RESUME."""
+        old = self.slots[pid]
+        conn.player_id, conn.alias = pid, old.alias
+        old.away = False
+        self.slots[pid] = conn
+        self.deadline = time.monotonic() + SELECT_DEADLINE_SECS
+        log(f"{pid} ({conn.alias}) reconnected from {conn.addr[0]}:"
+            f"{conn.addr[1]}; sending STATE_RESUME to both players")
+        for viewer in PLAYER_IDS:
+            target = self.slots[viewer]
+            if target is None or target.disconnected:
+                continue
+            who = "Welcome back" if viewer == pid else f"{conn.alias} is back"
+            self.send(target, "STATE_RESUME", {
+                "assigned_player_id": viewer,
+                "resumed_player": pid,
+                "round": self.round,
+                "phase": "SELECTING",
+                "players": self.players_snapshot(),
+                "you_submitted": viewer in self.actions,
+                "last_round_log": self.last_log,
+                "message": f"{who}! The match continues from round "
+                           f"{self.round}.",
+            })
+        self.maybe_evaluate()
+
+    def grace_expired(self, pid):
+        """The reconnect window ran out: forfeit (or abandon the match)."""
+        conn = self.slots[pid]
+        log(f"Grace period for {pid} ({conn.alias}) expired")
+        other = self.other_of(pid)
+        other_conn = self.slots[other]
+        if other_conn is not None and not other_conn.disconnected:
+            self.end_game(other, "FORFEIT")
+        else:
+            self.cleanup("both players lost")
 
     def start_match(self):
         """GAME_START: set starting stats, tell both clients, begin round 1."""
@@ -589,6 +696,7 @@ class KnightDuelServer:
                 winner = pid
                 break
 
+        self.last_log = combat_log
         ended = winner is not None or rnd >= MAX_ROUNDS
         if ended:
             # Final state keeps the ending round's values.
@@ -664,13 +772,17 @@ class KnightDuelServer:
         self.set_state(State.WAITING_FOR_PLAYERS, "reset")
 
     # ---- disconnect handling (single teardown path) -----------------------
-    def drop(self, conn, reason, graceful=False):
-        """Handle a departure exactly once, then close the socket."""
+    def drop(self, conn, reason, graceful=False, intentional=False):
+        """Handle a departure exactly once, then close the socket.
+
+        ``intentional`` is True for a QUIT message or a protocol violation
+        (immediate forfeit); False for an abrupt network drop (grace period).
+        """
         first_time = not conn.disconnected
         conn.disconnected = True
         if first_time:
             log(f"{conn.label()} disconnected ({reason})")
-            self.handle_departure(conn)
+            self.handle_departure(conn, intentional)
         if graceful:
             conn.closing = True
             if conn.outbuf and conn.sock in self.conns:
@@ -678,7 +790,7 @@ class KnightDuelServer:
                 return
         self.close_socket(conn)
 
-    def handle_departure(self, conn):
+    def handle_departure(self, conn, intentional=False):
         """Apply the FSM section 6 table for a player leaving."""
         pid = conn.player_id
         if pid is None:
@@ -687,7 +799,10 @@ class KnightDuelServer:
             self.slots[pid] = None                  # free the slot
         elif self.state in (State.PLAYER_TURN, State.GAME_START,
                             State.EVALUATE_MOVE):
-            other = "Player_2" if pid == "Player_1" else "Player_1"
+            if not intentional and self.grace > 0:
+                self.mark_away(conn)                # hold state, wait
+                return
+            other = self.other_of(pid)
             other_conn = self.slots[other]
             if other_conn is not None and not other_conn.disconnected:
                 self.end_game(other, "FORFEIT")     # remaining player wins
@@ -718,12 +833,16 @@ def parse_args(argv=None):
                         metavar="PORT",
                         help=f"listening port ({MIN_PORT}-{MAX_PORT}); binds "
                              f"to {BIND_HOST}")
+    parser.add_argument("--grace", type=int, default=GRACE_SECS,
+                        metavar="SECS",
+                        help="seconds to hold a dropped player's seat "
+                             f"(default {GRACE_SECS}; 0 = forfeit at once)")
     return parser.parse_args(argv)
 
 
 def main():
     args = parse_args()
-    server = KnightDuelServer(args.port)
+    server = KnightDuelServer(args.port, args.grace)
     try:
         server.start()
         server.run()
